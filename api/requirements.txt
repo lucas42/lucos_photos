@@ -3,7 +3,7 @@ fastapi>=0.165.1
 jinja2>=3.1.6
 python-multipart
 uvicorn[standard]>=0.55.0
-sqlalchemy>=2.1.9
+sqlalchemy>=2.1.10
 psycopg2-binary
 httpx
 pgvector
