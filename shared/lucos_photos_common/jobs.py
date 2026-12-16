@@ -65,6 +65,8 @@ THUMBNAIL_WIDTH = 400
 FACE_SIMILARITY_THRESHOLD = float(os.environ.get("FACE_SIMILARITY_THRESHOLD", 0.5))
 # Stricter than FACE_SIMILARITY_THRESHOLD: a false match here would hide a real face.
 FACE_LABEL_MATCH_THRESHOLD = 0.2
+# pgvector's default of 40 misses the true nearest face often enough to auto-assign the wrong person.
+NEAREST_PERSON_EF_SEARCH = 400
 EMPTIED_PERSON_GRACE = timedelta(days=7)
 
 
@@ -133,6 +135,8 @@ def nearest_person_statement(embedding, photo_id, rejected_person_ids=()):
 def find_nearest_person(db, embedding, photo_id, rejected_person_ids=()):
     """(person_id, cosine distance) of the nearest face on another photo that has a person
     and isn't marked not-a-face, skipping rejected persons; None if there is no candidate."""
+    from sqlalchemy import text
+
     candidate_filter = [
         *matchable_face_filter(),
         Face.person_id.isnot(None),
@@ -144,6 +148,7 @@ def find_nearest_person(db, embedding, photo_id, rejected_person_ids=()):
     if db.query(Face.id).join(FaceEmbedding, FaceEmbedding.face_id == Face.id).filter(*candidate_filter).limit(1).first() is None:
         return None
     stmt, params = nearest_person_statement(embedding, photo_id, rejected_person_ids)
+    db.execute(text(f"SET LOCAL hnsw.ef_search = {NEAREST_PERSON_EF_SEARCH}"))
     row = db.execute(stmt, params).fetchone()
     if row is None or row.d is None:
         return None

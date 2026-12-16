@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from lucos_photos_common.database import get_engine
@@ -139,6 +139,21 @@ def test_no_candidates_returns_none(db):
 
     assert find_nearest_person(db, QUERY, only_photo.id) is None
     assert find_nearest_person(db, QUERY, photo(db).id, {only.id}) is None
+
+
+def test_the_search_runs_with_the_raised_ef_search(db):
+    face(db, photo(db), person(db, "Close"), CLOSE)
+    seen = []
+
+    def record(conn, cursor, statement, *args):
+        if "<=>" in statement:
+            cursor.execute("SELECT current_setting('hnsw.ef_search', true)")
+            seen.append(cursor.fetchone()[0])
+
+    event.listen(db.connection(), "before_cursor_execute", record)
+    find_nearest_person(db, QUERY, photo(db).id)
+
+    assert seen == ["400"]
 
 
 def test_the_hnsw_index_can_serve_the_query(db):
