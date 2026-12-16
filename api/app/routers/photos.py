@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -350,7 +351,8 @@ def upload_photo(
         # Idempotency: if a media item with this hash already exists, return it.
         # If the existing record lacks taken_at and the client supplied one this time,
         # update the record — the first upload may have been sent without the header.
-        with _upload_store_lock:
+        with ExitStack() as store_lock:
+            store_lock.enter_context(_upload_store_lock)
             existing = db.query(MediaItem).filter(MediaItem.sha256_hash == sha256_hash).first()
             if existing:
                 # A matching row is not proof the file is actually stored — the database
@@ -390,6 +392,7 @@ def upload_photo(
                             existing_staged_path.unlink()
                         raise
 
+                    store_lock.close()  # don't hold the lock over Redis
                     enqueue_process_media(str(existing.id), media_type=existing.media_type)
                     print(f"upload_photo: repairing missing file for existing photo {sha256_hash}", flush=True)
                     # 201 (not 200) — real bytes were written and reprocessing was kicked

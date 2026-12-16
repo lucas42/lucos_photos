@@ -13,6 +13,7 @@ import app.routers.photos as photos_module
 from app.database import get_db
 from app.main import app
 from lucos_photos_common.database import Base
+from lucos_photos_common.models import MediaItem
 
 AUTH_HEADER = {"Authorization": "Bearer validkey"}
 
@@ -93,3 +94,22 @@ def test_concurrent_uploads_of_the_same_file_keep_the_file(_loganne, _enqueue, c
 
     assert sorted(results, key=str) == [200, 201]
     assert (photos_module.UPLOADS_DIR / f"{hashlib.sha256(content).hexdigest()}.jpg").read_bytes() == content
+
+
+@patch("app.routers.photos.emit_loganne_event")
+def test_repair_releases_the_lock_before_enqueueing(_loganne, client, db_session):
+    content = _jpeg()
+    db_session.add(MediaItem(sha256_hash=hashlib.sha256(content).hexdigest(), file_extension="jpg"))
+    db_session.commit()
+    locked_during_enqueue = []
+
+    def record(*args, **kwargs):
+        locked_during_enqueue.append(photos_module._upload_store_lock.locked())
+
+    results = []
+    with patch("app.routers.photos.enqueue_process_media", record), \
+         patch("app.routers.photos.MIN_FREE_DISK_SPACE", 0):
+        _upload(client, content, results)
+
+    assert results == [201]
+    assert locked_during_enqueue == [False]
