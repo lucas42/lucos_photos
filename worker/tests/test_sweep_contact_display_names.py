@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from lucos_photos_common.jobs import sweep_contact_display_names
 from lucos_photos_common.models import Person
@@ -176,3 +178,73 @@ class TestSweepContactDisplayNames:
         db_session.refresh(person2)
         assert person1.display_name == "Person One"  # unchanged — fetch failed
         assert person2.display_name == "Updated Two"
+
+
+class TestSweepFollowsContactRedirects:
+
+    @pytest.fixture(autouse=True)
+    def contacts_server(self, monkeypatch):
+        """Contact 7 has been merged into 99; goes through a real httpx client so the redirect is followed."""
+        monkeypatch.setenv("LUCOS_CONTACTS_ORIGIN", "https://contacts.l42.eu")
+        monkeypatch.setenv("KEY_LUCOS_CONTACTS", "testkey")
+        self.requests = []
+
+        def handler(request):
+            self.requests.append((request.url.path, request.headers.get("Authorization")))
+            if request.url.path == "/people/7":
+                return httpx.Response(302, headers={"Location": "/people/99"})
+            return httpx.Response(200, json={"id": 99, "name": "Canonical Name"})
+
+        def get(url, follow_redirects=False, **kwargs):
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                return client.get(url, follow_redirects=follow_redirects, **kwargs)
+
+        with patch("httpx.get", side_effect=get):
+            yield
+
+    def test_updates_contact_id_and_display_name(self, db_session):
+        person = _make_person(db_session, contact_id="7", display_name="Old Name")
+
+        assert sweep_contact_display_names() is True
+
+        db_session.refresh(person)
+        assert person.contact_id == "99"
+        assert person.display_name == "Canonical Name"
+        assert self.requests == [("/people/7", "Bearer testkey"), ("/people/99", "Bearer testkey")]
+
+    def test_updates_contact_id_when_name_is_unchanged(self, db_session):
+        person = _make_person(db_session, contact_id="7", display_name="Canonical Name")
+
+        sweep_contact_display_names()
+
+        db_session.refresh(person)
+        assert person.contact_id == "99"
+
+    def test_leaves_contact_id_alone_if_another_person_has_the_canonical_one(self, db_session, caplog):
+        canonical = _make_person(db_session, contact_id="99", display_name="Canonical Name")
+        stale = _make_person(db_session, contact_id="7", display_name="Old Name")
+
+        assert sweep_contact_display_names() is True
+
+        db_session.refresh(stale)
+        db_session.refresh(canonical)
+        assert stale.contact_id == "7"
+        assert stale.display_name == "Canonical Name"
+        assert canonical.contact_id == "99"
+        assert "already linked" in caplog.text
+
+    def test_commits_healed_contact_id_before_the_next_fetch(self, db_session):
+        _make_person(db_session, contact_id="7", display_name="Old Name")
+        _make_person(db_session, contact_id="42", display_name="Other")
+
+        def record_commit(session):
+            self.requests.append("commit")
+
+        event.listen(Session, "after_commit", record_commit)
+        try:
+            sweep_contact_display_names()
+        finally:
+            event.remove(Session, "after_commit", record_commit)
+
+        events = [e if e == "commit" else e[0] for e in self.requests]
+        assert events[:4] == ["/people/7", "/people/99", "commit", "/people/42"]
