@@ -21,7 +21,7 @@ def get_redis() -> Redis:
     global _redis_conn
     if _redis_conn is None:
         redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379")
-        _redis_conn = Redis.from_url(redis_url)
+        _redis_conn = Redis.from_url(redis_url, socket_timeout=2, socket_connect_timeout=2)
     return _redis_conn
 
 
