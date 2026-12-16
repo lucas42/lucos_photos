@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import verify_key, verify_session_or_key
 from app.database import get_db
+from app.db_lock import serialised
 from app.routers.people import _enqueue_profile_picture, delete_person_if_emptied
 from app.redis_client import enqueue_process_media
 from app.serializers import face_to_dict_simple, person_to_dict, photo_to_dict, photo_url
@@ -639,7 +640,7 @@ def get_photo(
 
 
 @router.post("/photos/{photo_id}/ignore-unlinked-people", status_code=status.HTTP_200_OK)
-async def ignore_unlinked_people(
+def ignore_unlinked_people(
     photo_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -648,61 +649,64 @@ async def ignore_unlinked_people(
 
     Returns the ids it changed so the caller can undo exactly this action.
     """
-    photo = _get_photo_or_404(photo_id, db)
-    people = (
-        db.query(Person)
-        .filter(Person.id.in_(db.query(Face.person_id).filter(Face.photo_id == photo.id, Face.person_id.isnot(None))))
-        .all()
-    )
-    ignored, skipped_flagged = [], 0
-    for person in people:
-        if person.is_background or person.contact_id or person.display_name:
-            continue
-        if person.flagged_at:
-            skipped_flagged += 1
-            continue
-        person.is_background = True
-        ignored.append(str(person.id))
-    db.commit()
+    with serialised(db):
+        photo = _get_photo_or_404(photo_id, db)
+        people = (
+            db.query(Person)
+            .filter(Person.id.in_(db.query(Face.person_id).filter(Face.photo_id == photo.id, Face.person_id.isnot(None))))
+            .all()
+        )
+        ignored, skipped_flagged = [], 0
+        for person in people:
+            if person.is_background or person.contact_id or person.display_name:
+                continue
+            if person.flagged_at:
+                skipped_flagged += 1
+                continue
+            person.is_background = True
+            ignored.append(str(person.id))
+        db.commit()
+        url = photo_url(photo.id)
 
     if ignored:
-        await emit_loganne_event("peopleMarkedBackground", f"Ignored {len(ignored)} unlinked people from a photo in lucos_photos", url=photo_url(photo.id))
+        from_thread.run(partial(emit_loganne_event, "peopleMarkedBackground", f"Ignored {len(ignored)} unlinked people from a photo in lucos_photos", url=url))
 
     return {"ignoredPersonIds": ignored, "skippedFlagged": skipped_flagged}
 
 
 @router.delete("/photos/{photo_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_photo(
+def delete_photo(
     photo_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
 ):
     """Delete a photo, all its associated data, and its physical files on disk."""
-    photo = _get_photo_or_404(photo_id, db)
+    with serialised(db):
+        photo = _get_photo_or_404(photo_id, db)
 
-    # Capture info before deleting the DB row (ORM attributes are expired after commit)
-    date_label = photo_date_label(photo)
-    sha = photo.sha256_hash
-    ext = photo.file_extension
-    media_type = photo.media_type
+        # Capture info before deleting the DB row (ORM attributes are expired after commit)
+        date_label = photo_date_label(photo)
+        sha = photo.sha256_hash
+        ext = photo.file_extension
+        media_type = photo.media_type
 
-    # Delete dependent rows manually (no cascade defined on the models)
-    person_ids = {pid for (pid,) in db.query(Face.person_id).filter(Face.photo_id == photo.id, Face.person_id.isnot(None))}
-    # A person's profile picture can point at this photo; release it (FK) and regenerate afterwards.
-    profile_person_ids = [pid for (pid,) in db.query(Person.id).filter(Person.profile_photo_id == photo.id)]
-    db.query(Person).filter(Person.profile_photo_id == photo.id).update(
-        {Person.profile_photo_id: None, Person.profile_auto_generated: None}, synchronize_session=False
-    )
-    db.query(Face).filter(Face.photo_id == photo.id).delete()
-    db.query(ProcessingStatus).filter(ProcessingStatus.photo_id == photo.id).delete()
-    db.delete(photo)
-    db.flush()
-    for person_id in person_ids:
-        delete_person_if_emptied(db, person_id)
-    db.commit()
-    for person_id in profile_person_ids:
-        if db.query(Person.id).filter(Person.id == person_id).first() is not None:
-            _enqueue_profile_picture(str(person_id))
+        # Delete dependent rows manually (no cascade defined on the models)
+        person_ids = {pid for (pid,) in db.query(Face.person_id).filter(Face.photo_id == photo.id, Face.person_id.isnot(None))}
+        # A person's profile picture can point at this photo; release it (FK) and regenerate afterwards.
+        profile_person_ids = [pid for (pid,) in db.query(Person.id).filter(Person.profile_photo_id == photo.id)]
+        db.query(Person).filter(Person.profile_photo_id == photo.id).update(
+            {Person.profile_photo_id: None, Person.profile_auto_generated: None}, synchronize_session=False
+        )
+        db.query(Face).filter(Face.photo_id == photo.id).delete()
+        db.query(ProcessingStatus).filter(ProcessingStatus.photo_id == photo.id).delete()
+        db.delete(photo)
+        db.flush()
+        for person_id in person_ids:
+            delete_person_if_emptied(db, person_id)
+        db.commit()
+        regen_ids = [pid for pid in profile_person_ids if db.query(Person.id).filter(Person.id == pid).first() is not None]
+    for person_id in regen_ids:
+        _enqueue_profile_picture(str(person_id))
 
     # Remove physical files after the DB commit so a failed file deletion doesn't
     # leave an orphaned DB row. Missing files are silently ignored.
@@ -715,7 +719,7 @@ async def delete_photo(
     for f in files_to_delete:
         f.unlink(missing_ok=True)
 
-    await emit_loganne_event("photoDeleted", f"Photo {date_label} deleted from lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "photoDeleted", f"Photo {date_label} deleted from lucos_photos"))
 
 
 @router.get("/photo_files/original/{photo_id_with_ext}")

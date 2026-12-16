@@ -5,11 +5,13 @@ import os
 import time
 import uuid
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Optional
 
 import mimeparse
 import numpy as np
+from anyio import from_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -20,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import verify_session_or_key, verify_session_or_key_for_embedded_image
 from app.database import get_db
+from app.db_lock import serialised
 from app.serializers import DERIVATIVES_DIR, person_profile_picture_url, person_to_dict, photo_to_dict
 from app.services import emit_loganne_event, fetch_contact_name
 from lucos_photos_common.models import Face, FaceEmbedding, FacePersonRejection, MediaItem, Person, PhotoPerson, ProcessingState, ProcessingStatus
@@ -99,7 +102,7 @@ def list_people(
 
 
 @router.post("/people", status_code=status.HTTP_201_CREATED)
-async def create_person(
+def create_person(
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -117,55 +120,59 @@ async def create_person(
     contact_id = body.get("contactId")
 
     if contact_id:
-        contact_name = await fetch_contact_name(str(contact_id))
+        contact_name = from_thread.run(fetch_contact_name, str(contact_id))
         if contact_name:
             name = contact_name
 
     faces = []
+    face_uuids = []
     if face_id_strs:
-        face_uuids = []
         for fid in face_id_strs:
             try:
                 face_uuids.append(uuid.UUID(str(fid)))
             except (ValueError, AttributeError):
                 raise HTTPException(status_code=422, detail=f"Invalid face ID: {fid!r}")
-        faces = db.query(Face).filter(Face.id.in_(face_uuids)).all()
-        if len(faces) != len(set(face_uuids)):
-            found_ids = {f.id for f in faces}
-            missing = [str(u) for u in face_uuids if u not in found_ids]
-            raise HTTPException(status_code=404, detail=f"Face(s) not found: {', '.join(missing)}")
+    with serialised(db):
+        if face_uuids:
+            faces = db.query(Face).filter(Face.id.in_(face_uuids)).all()
+            if len(faces) != len(set(face_uuids)):
+                found_ids = {f.id for f in faces}
+                missing = [str(u) for u in face_uuids if u not in found_ids]
+                raise HTTPException(status_code=404, detail=f"Face(s) not found: {', '.join(missing)}")
 
-    person = Person(display_name=name, contact_id=contact_id)
-    db.add(person)
-    try:
-        db.flush()
-    except IntegrityError as e:
-        db.rollback()
-        # Handle unique constraint for contact_id if it already exists (Postgres code 23505, with SQLite fallback for tests)
-        is_unique_violation = (e.orig and hasattr(e.orig, 'pgcode') and e.orig.pgcode == '23505') or \
-                              ("UNIQUE constraint failed" in str(e))
-        if is_unique_violation:
-            raise HTTPException(status_code=409, detail="A person with this contactId already exists")
-        raise
-    except Exception:
-        db.rollback()
-        raise
+        person = Person(display_name=name, contact_id=contact_id)
+        db.add(person)
+        try:
+            db.flush()
+        except IntegrityError as e:
+            db.rollback()
+            # Handle unique constraint for contact_id if it already exists (Postgres code 23505, with SQLite fallback for tests)
+            is_unique_violation = (e.orig and hasattr(e.orig, 'pgcode') and e.orig.pgcode == '23505') or \
+                                  ("UNIQUE constraint failed" in str(e))
+            if is_unique_violation:
+                raise HTTPException(status_code=409, detail="A person with this contactId already exists")
+            raise
+        except Exception:
+            db.rollback()
+            raise
 
-    needs_regen = {person.id}
-    if faces:
-        needs_regen = move_faces_to_person(db, faces, person)
+        needs_regen = {person.id}
+        if faces:
+            needs_regen = move_faces_to_person(db, faces, person)
 
-    db.commit()
-    db.refresh(person)
+        db.commit()
+        db.refresh(person)
+        result = person_to_dict(person)
+        label = person.display_name or person.id
 
     if faces:
         for pid in needs_regen:
             _enqueue_profile_picture(str(pid))
-        await emit_loganne_event("peopleSplit", f"{len(faces)} face(s) split into new person {person.display_name or person.id} in lucos_photos")
+        from_thread.run(partial(emit_loganne_event, "peopleSplit", f"{len(faces)} face(s) split into new person {label} in lucos_photos"))
     else:
-        await emit_loganne_event("personCreated", f"{person.display_name or person.id} created in lucos_photos")
+        from_thread.run(partial(emit_loganne_event, "personCreated", f"{label} created in lucos_photos"))
 
-    return person_to_dict(person)
+    return result
 
 
 @router.get("/people/by-contact/{contact_id}/profile-picture")
@@ -384,7 +391,7 @@ def get_person_profile_picture(
 
 
 @router.put("/people/{person_id}/contact")
-async def link_person_contact(
+def link_person_contact(
     person_id: str,
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
@@ -395,36 +402,38 @@ async def link_person_contact(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
-
     contact_id = body.get("contactId")
-    if not contact_id:
-        raise HTTPException(status_code=422, detail="contactId is required")
 
-    person.contact_id = str(contact_id)
-    try:
-        db.commit()
-    except IntegrityError as e:
-        db.rollback()
-        is_unique_violation = (e.orig and hasattr(e.orig, 'pgcode') and e.orig.pgcode == '23505') or \
-                              ("UNIQUE constraint failed" in str(e))
-        if is_unique_violation:
-            existing = db.query(Person).filter(Person.contact_id == str(contact_id)).first()
-            existing_person_id = str(existing.id) if existing else None
-            raise HTTPException(
-                status_code=409,
-                detail={"message": "A person with this contactId already exists", "existingPersonId": existing_person_id},
-            )
-        raise
-    db.refresh(person)
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
+        if not contact_id:
+            raise HTTPException(status_code=422, detail="contactId is required")
 
-    contact_name = await fetch_contact_name(str(contact_id))
-    if contact_name:
-        person.display_name = contact_name
-        db.commit()
+        person.contact_id = str(contact_id)
+        try:
+            db.commit()
+        except IntegrityError as e:
+            db.rollback()
+            is_unique_violation = (e.orig and hasattr(e.orig, 'pgcode') and e.orig.pgcode == '23505') or \
+                                  ("UNIQUE constraint failed" in str(e))
+            if is_unique_violation:
+                existing = db.query(Person).filter(Person.contact_id == str(contact_id)).first()
+                existing_person_id = str(existing.id) if existing else None
+                raise HTTPException(
+                    status_code=409,
+                    detail={"message": "A person with this contactId already exists", "existingPersonId": existing_person_id},
+                )
+            raise
         db.refresh(person)
+
+    contact_name = from_thread.run(fetch_contact_name, str(contact_id))
+    if contact_name:
+        with serialised(db):
+            person.display_name = contact_name
+            db.commit()
+            db.refresh(person)
     else:
         logging.warning(
             "link_person_contact: failed to fetch name for contact %s (person %s); "
@@ -432,13 +441,13 @@ async def link_person_contact(
             contact_id, person_uuid,
         )
 
-    await emit_loganne_event("personContactLinked", f"{person.display_name or str(person_uuid)} linked to contact {contact_id} in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personContactLinked", f"{person.display_name or str(person_uuid)} linked to contact {contact_id} in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.delete("/people/{person_id}/contact", status_code=status.HTTP_204_NO_CONTENT)
-async def unlink_person_contact(
+def unlink_person_contact(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -448,14 +457,15 @@ async def unlink_person_contact(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.contact_id = None
-    db.commit()
+        person.contact_id = None
+        db.commit()
 
-    await emit_loganne_event("personContactUnlinked", f"{person.display_name or str(person_uuid)} unlinked from contact in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personContactUnlinked", f"{person.display_name or str(person_uuid)} unlinked from contact in lucos_photos"))
 
 
 @router.post("/people/merge")
@@ -585,7 +595,7 @@ def merge_people(
 
 
 @router.put("/people/{person_id}/background", status_code=status.HTTP_200_OK)
-async def mark_person_background(
+def mark_person_background(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -596,21 +606,22 @@ async def mark_person_background(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.is_background = True
-    db.commit()
-    db.refresh(person)
+        person.is_background = True
+        db.commit()
+        db.refresh(person)
 
-    await emit_loganne_event("personMarkedBackground", f"{person.display_name or str(person_uuid)} marked as background face in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personMarkedBackground", f"{person.display_name or str(person_uuid)} marked as background face in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.delete("/people/{person_id}/background", status_code=status.HTTP_200_OK)
-async def unmark_person_background(
+def unmark_person_background(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -621,21 +632,22 @@ async def unmark_person_background(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.is_background = False
-    db.commit()
-    db.refresh(person)
+        person.is_background = False
+        db.commit()
+        db.refresh(person)
 
-    await emit_loganne_event("personUnmarkedBackground", f"{person.display_name or str(person_uuid)} unmarked as background face in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personUnmarkedBackground", f"{person.display_name or str(person_uuid)} unmarked as background face in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.put("/people/{person_id}/flag", status_code=status.HTTP_200_OK)
-async def flag_person(
+def flag_person(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -648,21 +660,22 @@ async def flag_person(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.flagged_at = func.now()
-    db.commit()
-    db.refresh(person)
+        person.flagged_at = func.now()
+        db.commit()
+        db.refresh(person)
 
-    await emit_loganne_event("personFlagged", f"{person.display_name or str(person_uuid)} flagged in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personFlagged", f"{person.display_name or str(person_uuid)} flagged in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.delete("/people/{person_id}/flag", status_code=status.HTTP_200_OK)
-async def unflag_person(
+def unflag_person(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -673,21 +686,22 @@ async def unflag_person(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.flagged_at = None
-    db.commit()
-    db.refresh(person)
+        person.flagged_at = None
+        db.commit()
+        db.refresh(person)
 
-    await emit_loganne_event("personUnflagged", f"{person.display_name or str(person_uuid)} unflagged in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "personUnflagged", f"{person.display_name or str(person_uuid)} unflagged in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.put("/people/{person_id}/profile-picture", status_code=status.HTTP_200_OK)
-async def set_profile_picture(
+def set_profile_picture(
     person_id: str,
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
@@ -707,36 +721,37 @@ async def set_profile_picture(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    photo_id_str = body.get("photoId")
-    if not photo_id_str:
-        raise HTTPException(status_code=422, detail="photoId is required")
-    try:
-        photo_uuid = uuid.UUID(str(photo_id_str))
-    except ValueError:
-        raise HTTPException(status_code=422, detail="photoId must be a valid UUID")
+        photo_id_str = body.get("photoId")
+        if not photo_id_str:
+            raise HTTPException(status_code=422, detail="photoId is required")
+        try:
+            photo_uuid = uuid.UUID(str(photo_id_str))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="photoId must be a valid UUID")
 
-    face_exists = db.query(Face).filter(Face.person_id == person_uuid, Face.photo_id == photo_uuid).first()
-    if not face_exists:
-        raise HTTPException(status_code=422, detail="Chosen photo does not contain a face belonging to this person")
+        face_exists = db.query(Face).filter(Face.person_id == person_uuid, Face.photo_id == photo_uuid).first()
+        if not face_exists:
+            raise HTTPException(status_code=422, detail="Chosen photo does not contain a face belonging to this person")
 
-    person.profile_photo_id = photo_uuid
-    person.profile_auto_generated = False
-    db.commit()
-    db.refresh(person)
+        person.profile_photo_id = photo_uuid
+        person.profile_auto_generated = False
+        db.commit()
+        db.refresh(person)
 
     _enqueue_generate_manual_profile_picture(str(person_uuid), str(photo_uuid))
 
-    await emit_loganne_event("profilePictureSet", f"Profile picture manually set for {person.display_name or str(person_uuid)} in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "profilePictureSet", f"Profile picture manually set for {person.display_name or str(person_uuid)} in lucos_photos"))
 
     return person_to_dict(person)
 
 
 @router.delete("/people/{person_id}/profile-picture", status_code=status.HTTP_200_OK)
-async def revert_profile_picture(
+def revert_profile_picture(
     person_id: str,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -747,17 +762,18 @@ async def revert_profile_picture(
     except ValueError:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+    with serialised(db):
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    person.profile_auto_generated = None
-    db.commit()
-    db.refresh(person)
+        person.profile_auto_generated = None
+        db.commit()
+        db.refresh(person)
 
     _enqueue_profile_picture(str(person_uuid))
 
-    await emit_loganne_event("profilePictureReverted", f"Profile picture reverted to automatic for {person.display_name or str(person_uuid)} in lucos_photos")
+    from_thread.run(partial(emit_loganne_event, "profilePictureReverted", f"Profile picture reverted to automatic for {person.display_name or str(person_uuid)} in lucos_photos"))
 
     return person_to_dict(person)
 
