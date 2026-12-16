@@ -5,13 +5,17 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlencode
 
 import mimeparse
+from anyio import from_thread
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -52,6 +56,9 @@ MAX_VIDEO_SIZE = int(os.environ.get("MAX_VIDEO_SIZE", 500 * 1024 * 1024))
 MIN_FREE_DISK_SPACE = int(os.environ.get("MIN_FREE_DISK_SPACE", 500 * 1024 * 1024))
 
 _UPLOAD_CHUNK_SIZE = 64 * 1024  # 64KB chunks
+
+# Uploads run in the threadpool: without this, a duplicate losing the insert race unlinks the winner's file.
+_upload_store_lock = threading.Lock()
 
 VIDEO_MIME_TYPES = {"video/mp4", "video/quicktime"}
 
@@ -255,7 +262,7 @@ def _serve_file_with_range_support(
 
 
 @router.post("/photos", status_code=status.HTTP_201_CREATED)
-async def upload_photo(
+def upload_photo(
     file: UploadFile,
     _: Annotated[None, Depends(verify_key)],
     db: Session = Depends(get_db),
@@ -297,7 +304,7 @@ async def upload_photo(
         total_bytes = 0
         try:
             while True:
-                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                chunk = file.file.read(_UPLOAD_CHUNK_SIZE)
                 if not chunk:
                     break
                 total_bytes += len(chunk)
@@ -344,92 +351,95 @@ async def upload_photo(
         # Idempotency: if a media item with this hash already exists, return it.
         # If the existing record lacks taken_at and the client supplied one this time,
         # update the record — the first upload may have been sent without the header.
-        existing = db.query(MediaItem).filter(MediaItem.sha256_hash == sha256_hash).first()
-        if existing:
-            # A matching row is not proof the file is actually stored — the database
-            # can survive a volume loss that takes the file with it (see #525). Check
-            # both the final location and staging (a fresh upload sits there briefly
-            # before the worker moves it) before treating this as a genuine no-op.
-            existing_original_path = PHOTOS_DIR / "originals" / f"{sha256_hash}.{existing.file_extension}"
-            existing_staged_path = UPLOADS_DIR / f"{sha256_hash}.{existing.file_extension}"
-            if not existing_original_path.exists() and not existing_staged_path.exists():
-                # Repair: keep the existing row and its metadata, write the bytes we
-                # just streamed, and put the item back through normal processing —
-                # the missing file is the only thing wrong here.
-                tmp_path.rename(existing_staged_path)
-                tmp_path = None  # moved; the outer finally block must not delete it
+        with ExitStack() as store_lock:
+            store_lock.enter_context(_upload_store_lock)
+            existing = db.query(MediaItem).filter(MediaItem.sha256_hash == sha256_hash).first()
+            if existing:
+                # A matching row is not proof the file is actually stored — the database
+                # can survive a volume loss that takes the file with it (see #525). Check
+                # both the final location and staging (a fresh upload sits there briefly
+                # before the worker moves it) before treating this as a genuine no-op.
+                existing_original_path = PHOTOS_DIR / "originals" / f"{sha256_hash}.{existing.file_extension}"
+                existing_staged_path = UPLOADS_DIR / f"{sha256_hash}.{existing.file_extension}"
+                if not existing_original_path.exists() and not existing_staged_path.exists():
+                    # Repair: keep the existing row and its metadata, write the bytes we
+                    # just streamed, and put the item back through normal processing —
+                    # the missing file is the only thing wrong here.
+                    tmp_path.rename(existing_staged_path)
+                    tmp_path = None  # moved; the outer finally block must not delete it
 
-                try:
-                    proc_status = existing.processing_status
-                    if proc_status is not None:
-                        proc_status.state = ProcessingState.pending
-                        proc_status.error_message = None
-                    else:
-                        db.add(ProcessingStatus(photo_id=existing.id, state=ProcessingState.pending))
-                    if client_taken_at is not None and existing.taken_at is None:
-                        existing.taken_at = client_taken_at
-                    if x_description is not None and existing.description is None:
-                        existing.description = x_description
+                    try:
+                        proc_status = existing.processing_status
+                        if proc_status is not None:
+                            proc_status.state = ProcessingState.pending
+                            proc_status.error_message = None
+                        else:
+                            db.add(ProcessingStatus(photo_id=existing.id, state=ProcessingState.pending))
+                        if client_taken_at is not None and existing.taken_at is None:
+                            existing.taken_at = client_taken_at
+                        if x_description is not None and existing.description is None:
+                            existing.description = x_description
+                        db.commit()
+                        db.refresh(existing)
+                    except Exception:
+                        # Mirror the new-upload branch below: if the commit fails, the
+                        # staged file must not be left stranded — otherwise a retry would
+                        # see it present and treat this as a plain duplicate (200 no-op)
+                        # with processing_status never flipped to pending, reproducing
+                        # exactly the silent-loss shape this fix exists to close.
+                        db.rollback()
+                        if existing_staged_path.exists():
+                            existing_staged_path.unlink()
+                        raise
+
+                    store_lock.close()  # don't hold the lock over Redis
+                    enqueue_process_media(str(existing.id), media_type=existing.media_type)
+                    print(f"upload_photo: repairing missing file for existing photo {sha256_hash}", flush=True)
+                    # 201 (not 200) — real bytes were written and reprocessing was kicked
+                    # off, so this should count as an upload happening, not a no-op.
+                    return JSONResponse(status_code=201, content=photo_to_dict(existing))
+
+                updated = False
+                if client_taken_at is not None and existing.taken_at is None:
+                    existing.taken_at = client_taken_at
+                    updated = True
+                    print(f"upload_photo: updated taken_at to client-supplied {client_taken_at} for existing photo {sha256_hash}", flush=True)
+                if x_description is not None and existing.description is None:
+                    existing.description = x_description
+                    updated = True
+                    print(f"upload_photo: updated description for existing photo {sha256_hash}", flush=True)
+                if updated:
                     db.commit()
                     db.refresh(existing)
-                except Exception:
-                    # Mirror the new-upload branch below: if the commit fails, the
-                    # staged file must not be left stranded — otherwise a retry would
-                    # see it present and treat this as a plain duplicate (200 no-op)
-                    # with processing_status never flipped to pending, reproducing
-                    # exactly the silent-loss shape this fix exists to close.
-                    db.rollback()
-                    if existing_staged_path.exists():
-                        existing_staged_path.unlink()
-                    raise
+                return JSONResponse(status_code=200, content=photo_to_dict(existing))
 
-                enqueue_process_media(str(existing.id), media_type=existing.media_type)
-                print(f"upload_photo: repairing missing file for existing photo {sha256_hash}", flush=True)
-                # 201 (not 200) — real bytes were written and reprocessing was kicked
-                # off, so this should count as an upload happening, not a no-op.
-                return JSONResponse(status_code=201, content=photo_to_dict(existing))
+            # Determine file extension from filename, falling back to content type
+            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+            if not ext:
+                ext = _CONTENT_TYPE_TO_EXT.get(content_type, "jpg")
 
-            updated = False
-            if client_taken_at is not None and existing.taken_at is None:
-                existing.taken_at = client_taken_at
-                updated = True
-                print(f"upload_photo: updated taken_at to client-supplied {client_taken_at} for existing photo {sha256_hash}", flush=True)
-            if x_description is not None and existing.description is None:
-                existing.description = x_description
-                updated = True
-                print(f"upload_photo: updated description for existing photo {sha256_hash}", flush=True)
-            if updated:
+            # Move temp file to its final staging location
+            file_path = UPLOADS_DIR / f"{sha256_hash}.{ext}"
+            tmp_path.rename(file_path)
+            tmp_path = None  # temp file has been moved; don't delete it in finally block
+
+            if client_taken_at is not None:
+                print(f"upload_photo: storing client-supplied taken_at {client_taken_at} for photo {sha256_hash}", flush=True)
+
+            try:
+                # Create media item record and initial processing status
+                media_type = "video" if is_video else "photo"
+                photo = MediaItem(sha256_hash=sha256_hash, file_extension=ext, media_type=media_type, taken_at=client_taken_at, description=x_description)
+                db.add(photo)
+                db.flush()
+                db.add(ProcessingStatus(photo_id=photo.id, state=ProcessingState.pending))
                 db.commit()
-                db.refresh(existing)
-            return JSONResponse(status_code=200, content=photo_to_dict(existing))
-
-        # Determine file extension from filename, falling back to content type
-        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-        if not ext:
-            ext = _CONTENT_TYPE_TO_EXT.get(content_type, "jpg")
-
-        # Move temp file to its final staging location
-        file_path = UPLOADS_DIR / f"{sha256_hash}.{ext}"
-        tmp_path.rename(file_path)
-        tmp_path = None  # temp file has been moved; don't delete it in finally block
-
-        if client_taken_at is not None:
-            print(f"upload_photo: storing client-supplied taken_at {client_taken_at} for photo {sha256_hash}", flush=True)
-
-        try:
-            # Create media item record and initial processing status
-            media_type = "video" if is_video else "photo"
-            photo = MediaItem(sha256_hash=sha256_hash, file_extension=ext, media_type=media_type, taken_at=client_taken_at, description=x_description)
-            db.add(photo)
-            db.flush()
-            db.add(ProcessingStatus(photo_id=photo.id, state=ProcessingState.pending))
-            db.commit()
-            db.refresh(photo)
-        except Exception:
-            db.rollback()
-            if file_path.exists():
-                file_path.unlink()
-            raise
+                db.refresh(photo)
+            except Exception:
+                db.rollback()
+                if file_path.exists():
+                    file_path.unlink()
+                raise
 
     finally:
         # Clean up the temp file if it was never moved (failure path)
@@ -437,9 +447,9 @@ async def upload_photo(
             tmp_path.unlink()
 
     if is_video:
-        await emit_loganne_event("videoAdded", f"Video {photo_date_label(photo)} added to lucos_photos", url=photo_url(photo.id))
+        from_thread.run(partial(emit_loganne_event, "videoAdded", f"Video {photo_date_label(photo)} added to lucos_photos", url=photo_url(photo.id)))
     else:
-        await emit_loganne_event("photoAdded", f"Photo {photo_date_label(photo)} added to lucos_photos", url=photo_url(photo.id))
+        from_thread.run(partial(emit_loganne_event, "photoAdded", f"Photo {photo_date_label(photo)} added to lucos_photos", url=photo_url(photo.id)))
 
     # Enqueue a job for the worker to process this media item.
     # If Redis is unavailable, we log a warning and continue — the worker's
