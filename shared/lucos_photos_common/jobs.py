@@ -1478,9 +1478,12 @@ def sweep_contact_display_names() -> bool:
                     f"{contacts_url}/people/{person.contact_id}",
                     headers={"Accept": "application/json", "Authorization": f"Bearer {contacts_key}", "User-Agent": os.environ.get("SYSTEM", "")},
                     timeout=5.0,
+                    follow_redirects=True,  # contacts redirects merged contacts to the canonical one
                 )
                 response.raise_for_status()
-                canonical_name = response.json().get("name") or None
+                contact = response.json()
+                canonical_name = contact.get("name") or None
+                canonical_id = contact.get("id")
             except Exception as e:
                 logger.warning(
                     "sweep_contact_display_names: failed to fetch name for contact %s: %s",
@@ -1490,12 +1493,32 @@ def sweep_contact_display_names() -> bool:
                     transient_failures += 1
                 continue
 
+            changed = False
+            if canonical_id is not None and str(canonical_id) != person.contact_id:
+                # contact_id is unique, so a clash needs the two persons merging by hand
+                clash = db.query(Person.id).filter(Person.contact_id == str(canonical_id)).first()
+                if clash:
+                    logger.warning(
+                        "sweep_contact_display_names: contact %s redirects to %s, which person %s is already linked to; not updating contact_id of person %s",
+                        person.contact_id, canonical_id, clash.id, person.id,
+                    )
+                else:
+                    logger.info(
+                        "sweep_contact_display_names: updating person %s contact_id from %s to %s",
+                        person.id, person.contact_id, canonical_id,
+                    )
+                    person.contact_id = str(canonical_id)
+                    changed = True
+
             if canonical_name and person.display_name != canonical_name:
                 logger.info(
                     "sweep_contact_display_names: updating person %s display_name from %r to %r",
                     person.id, person.display_name, canonical_name,
                 )
                 person.display_name = canonical_name
+                changed = True
+
+            if changed:
                 updated += 1
 
         if updated:
