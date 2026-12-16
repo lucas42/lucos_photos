@@ -1493,7 +1493,7 @@ def sweep_contact_display_names() -> bool:
                     transient_failures += 1
                 continue
 
-            changed = False
+            changed = healed = False
             if canonical_id is not None and str(canonical_id) != person.contact_id:
                 # contact_id is unique, so a clash needs the two persons merging by hand
                 clash = db.query(Person.id).filter(Person.contact_id == str(canonical_id)).first()
@@ -1508,7 +1508,7 @@ def sweep_contact_display_names() -> bool:
                         person.id, person.contact_id, canonical_id,
                     )
                     person.contact_id = str(canonical_id)
-                    changed = True
+                    changed = healed = True
 
             if canonical_name and person.display_name != canonical_name:
                 logger.info(
@@ -1520,6 +1520,9 @@ def sweep_contact_display_names() -> bool:
 
             if changed:
                 updated += 1
+            if healed:
+                # contact_id is unique, so this row lock blocks face inserts until committed
+                db.commit()
 
         if updated:
             db.commit()

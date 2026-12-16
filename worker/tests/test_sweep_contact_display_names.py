@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from lucos_photos_common.jobs import sweep_contact_display_names
 from lucos_photos_common.models import Person
@@ -230,3 +232,19 @@ class TestSweepFollowsContactRedirects:
         assert stale.display_name == "Canonical Name"
         assert canonical.contact_id == "99"
         assert "already linked" in caplog.text
+
+    def test_commits_healed_contact_id_before_the_next_fetch(self, db_session):
+        _make_person(db_session, contact_id="7", display_name="Old Name")
+        _make_person(db_session, contact_id="42", display_name="Other")
+
+        def record_commit(session):
+            self.requests.append("commit")
+
+        event.listen(Session, "after_commit", record_commit)
+        try:
+            sweep_contact_display_names()
+        finally:
+            event.remove(Session, "after_commit", record_commit)
+
+        events = [e if e == "commit" else e[0] for e in self.requests]
+        assert events[:4] == ["/people/7", "/people/99", "commit", "/people/42"]
