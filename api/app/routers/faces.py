@@ -1,14 +1,17 @@
 """Routes for face listing and person assignment."""
 
 import uuid
+from functools import partial
 from typing import Annotated
 
+from anyio import from_thread
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.auth import verify_session_or_key
 from app.database import get_db
+from app.db_lock import serialised
 from app.face_labels import apply_face_label
 from app.prenaming import prename_tier1, prename_tier2
 from app.routers.people import _enqueue_profile_picture, delete_person_if_emptied, move_faces_to_person, unpin_if_untagged
@@ -52,7 +55,7 @@ def _clear_labels(db: Session, face_ids: list[uuid.UUID], person_id: uuid.UUID) 
 
 
 @router.post("/faces/not-person")
-async def faces_not_person(
+def faces_not_person(
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -64,32 +67,36 @@ async def faces_not_person(
         person_uuid = uuid.UUID(str(body.get("personId")))
     except ValueError:
         raise HTTPException(status_code=422, detail="personId must be a valid UUID")
-    faces = _load_faces(db, face_uuids)
-    if any(f.person_id != person_uuid for f in faces):
-        raise HTTPException(status_code=409, detail="Some faces are no longer on this person")
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    changed, regen = apply_face_label(db, faces, not_a_face=False)
-    db.commit()
+    with serialised(db):
+        faces = _load_faces(db, face_uuids)
+        if any(f.person_id != person_uuid for f in faces):
+            raise HTTPException(status_code=409, detail="Some faces are no longer on this person")
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        changed, regen = apply_face_label(db, faces, not_a_face=False)
+        db.commit()
+        name = person.display_name or str(person_uuid)
+        url = photo_url(faces[0].photo_id)
     for pid in regen:
         _enqueue_profile_picture(str(pid))
-    name = person.display_name or str(person_uuid)
-    await emit_loganne_event("facesRejected", f"Marked {len(faces)} face(s) as not {name} in lucos_photos", url=photo_url(faces[0].photo_id))
+    from_thread.run(partial(emit_loganne_event, "facesRejected", f"Marked {len(faces)} face(s) as not {name} in lucos_photos", url=url))
     return {"changed": changed}
 
 
 @router.post("/faces/not-a-face")
-async def faces_not_a_face(
+def faces_not_a_face(
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
 ):
     """Record that these detections aren't faces: excluded from matching, kept with a timestamp (lucas42/lucos_photos#622)."""
-    faces = _load_faces(db, _parse_face_ids(body))
-    changed, regen = apply_face_label(db, faces, not_a_face=True)
-    db.commit()
+    with serialised(db):
+        faces = _load_faces(db, _parse_face_ids(body))
+        changed, regen = apply_face_label(db, faces, not_a_face=True)
+        db.commit()
+        url = photo_url(faces[0].photo_id)
     for pid in regen:
         _enqueue_profile_picture(str(pid))
-    await emit_loganne_event("facesMarkedNotAFace", f"Marked {len(faces)} detection(s) as not a face in lucos_photos", url=photo_url(faces[0].photo_id))
+    from_thread.run(partial(emit_loganne_event, "facesMarkedNotAFace", f"Marked {len(faces)} detection(s) as not a face in lucos_photos", url=url))
     return {"changed": changed}
 
 
@@ -113,7 +120,7 @@ def list_faces(
 
 
 @router.put("/faces/{face_id}/person")
-async def assign_person(
+def assign_person(
     face_id: str,
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
@@ -124,41 +131,45 @@ async def assign_person(
     except ValueError:
         raise HTTPException(status_code=404, detail="Face not found")
 
-    face = db.query(Face).filter(Face.id == face_uuid).first()
-    if not face:
-        raise HTTPException(status_code=404, detail="Face not found")
+    with serialised(db):
+        face = db.query(Face).filter(Face.id == face_uuid).first()
+        if not face:
+            raise HTTPException(status_code=404, detail="Face not found")
 
-    person_id_str = body.get("personId")
-    if not person_id_str:
-        raise HTTPException(status_code=422, detail="personId is required")
+        person_id_str = body.get("personId")
+        if not person_id_str:
+            raise HTTPException(status_code=422, detail="personId is required")
 
-    try:
-        person_uuid = uuid.UUID(person_id_str)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="personId must be a valid UUID")
+        try:
+            person_uuid = uuid.UUID(person_id_str)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="personId must be a valid UUID")
 
-    person = db.query(Person).filter(Person.id == person_uuid).first()
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+        person = db.query(Person).filter(Person.id == person_uuid).first()
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
 
-    previous_person_id = face.person_id
-    face.person_id = person_uuid
-    face.person_confirmed = True
-    _clear_labels(db, [face.id], person_uuid)
-    db.flush()
-    regen_ids = {person_uuid}
-    if previous_person_id is not None and previous_person_id != person_uuid:
-        unpin_if_untagged(db, previous_person_id, face.photo_id)
-        if not delete_person_if_emptied(db, previous_person_id):
-            regen_ids.add(previous_person_id)
-    db.commit()
-    db.refresh(face)
+        previous_person_id = face.person_id
+        face.person_id = person_uuid
+        face.person_confirmed = True
+        _clear_labels(db, [face.id], person_uuid)
+        db.flush()
+        regen_ids = {person_uuid}
+        if previous_person_id is not None and previous_person_id != person_uuid:
+            unpin_if_untagged(db, previous_person_id, face.photo_id)
+            if not delete_person_if_emptied(db, previous_person_id):
+                regen_ids.add(previous_person_id)
+        db.commit()
+        db.refresh(face)
+        result = face_to_dict(face)
+        url = photo_url(face.photo_id)
+        photo_id = face.photo_id
     for pid in regen_ids:
         _enqueue_profile_picture(str(pid))
 
-    await emit_loganne_event("personTagged", f"Person {person_uuid} tagged on face {face_uuid} in photo {face.photo_id}", url=photo_url(face.photo_id))
+    from_thread.run(partial(emit_loganne_event, "personTagged", f"Person {person_uuid} tagged on face {face_uuid} in photo {photo_id}", url=url))
 
-    return face_to_dict(face)
+    return result
 
 
 @router.delete("/faces/{face_id}/person", status_code=status.HTTP_204_NO_CONTENT)
@@ -183,7 +194,7 @@ def unassign_person(
 
 
 @router.put("/faces/person")
-async def bulk_assign_person(
+def bulk_assign_person(
     body: dict,
     _: Annotated[None, Depends(verify_session_or_key)],
     db: Session = Depends(get_db),
@@ -218,29 +229,31 @@ async def bulk_assign_person(
         except (ValueError, AttributeError):
             raise HTTPException(status_code=422, detail=f"Invalid face ID: {fid!r}")
 
-    destination = db.query(Person).filter(Person.id == person_uuid).first()
-    if not destination:
-        raise HTTPException(status_code=404, detail="Destination person not found")
+    with serialised(db):
+        destination = db.query(Person).filter(Person.id == person_uuid).first()
+        if not destination:
+            raise HTTPException(status_code=404, detail="Destination person not found")
 
-    faces = db.query(Face).filter(Face.id.in_(face_uuids)).all()
-    if len(faces) != len(set(face_uuids)):
-        found_ids = {f.id for f in faces}
-        missing = [str(u) for u in face_uuids if u not in found_ids]
-        raise HTTPException(status_code=404, detail=f"Face(s) not found: {', '.join(missing)}")
+        faces = db.query(Face).filter(Face.id.in_(face_uuids)).all()
+        if len(faces) != len(set(face_uuids)):
+            found_ids = {f.id for f in faces}
+            missing = [str(u) for u in face_uuids if u not in found_ids]
+            raise HTTPException(status_code=404, detail=f"Face(s) not found: {', '.join(missing)}")
 
-    already_there = all(f.person_id == destination.id for f in faces)
-    _clear_labels(db, [f.id for f in faces], destination.id)
-    needs_regen = move_faces_to_person(db, faces, destination)
-    db.commit()
+        already_there = all(f.person_id == destination.id for f in faces)
+        _clear_labels(db, [f.id for f in faces], destination.id)
+        needs_regen = move_faces_to_person(db, faces, destination)
+        db.commit()
+        destination_name = destination.display_name or str(person_uuid)
+        url = photo_url(faces[0].photo_id)
 
     for pid in needs_regen:
         _enqueue_profile_picture(str(pid))
 
-    destination_name = destination.display_name or str(person_uuid)
     if already_there:
-        await emit_loganne_event("facesConfirmed", f"Confirmed {len(faces)} face(s) as {destination_name} in lucos_photos", url=photo_url(faces[0].photo_id))
+        from_thread.run(partial(emit_loganne_event, "facesConfirmed", f"Confirmed {len(faces)} face(s) as {destination_name} in lucos_photos", url=url))
     else:
-        await emit_loganne_event("facesMoved", f"Moved {len(faces)} face(s) to {destination_name} in lucos_photos", url=photo_url(faces[0].photo_id))
+        from_thread.run(partial(emit_loganne_event, "facesMoved", f"Moved {len(faces)} face(s) to {destination_name} in lucos_photos", url=url))
 
     return {"movedCount": len(faces), "personId": str(person_uuid)}
 
