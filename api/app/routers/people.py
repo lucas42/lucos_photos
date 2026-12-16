@@ -463,9 +463,10 @@ def unlink_person_contact(
             raise HTTPException(status_code=404, detail="Person not found")
 
         person.contact_id = None
+        label = person.display_name or str(person_uuid)
         db.commit()
 
-    from_thread.run(partial(emit_loganne_event, "personContactUnlinked", f"{person.display_name or str(person_uuid)} unlinked from contact in lucos_photos"))
+    from_thread.run(partial(emit_loganne_event, "personContactUnlinked", f"{label} unlinked from contact in lucos_photos"))
 
 
 @router.post("/people/merge")

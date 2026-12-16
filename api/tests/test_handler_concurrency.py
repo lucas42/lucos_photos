@@ -2,6 +2,7 @@ import inspect
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -158,3 +159,23 @@ def test_concurrent_rejections_of_the_same_face_are_serialised(_loganne, _enqueu
         assert db.query(FacePersonRejection).count() == 1
     engine.dispose()
     assert sorted(results, key=str) == [200, 409]
+
+
+def test_unlink_succeeds_if_the_person_is_deleted_once_the_lock_is_released(authenticated_client, db_session):
+    person_id, _, _ = _person_with_face(db_session)
+
+    @contextmanager
+    def serialised_then_delete(db):
+        with db_lock.serialised(db):
+            yield
+        with Session(db.get_bind()) as other:
+            other.query(Face).filter(Face.person_id == person_id).delete()
+            other.query(Person).filter(Person.id == person_id).delete()
+            other.commit()
+
+    with patch("app.routers.people.serialised", serialised_then_delete), \
+         patch("app.routers.people.emit_loganne_event") as loganne:
+        response = authenticated_client.delete(f"/people/{person_id}/contact")
+
+    assert response.status_code == 204
+    assert "Alice unlinked" in loganne.call_args.args[1]
