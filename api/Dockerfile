@@ -1,11 +1,11 @@
 FROM lucas42/lucos_navbar:2.3.2 AS navbar
 
-FROM node:26-alpine AS search-component
+FROM node:26.15.1-alpine AS search-component
 WORKDIR /build
 COPY api/search-component/package.json api/search-component/package-lock.json ./
 RUN npm ci
 
-FROM python:3.15-slim
+FROM python:3.15.3-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client && rm -rf /var/lib/apt/lists/*
 
