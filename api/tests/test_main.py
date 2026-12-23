@@ -267,6 +267,8 @@ class TestHealthChecks:
         with patch("app.main.get_redis", return_value=mock_redis):
             data = client.get("/_info").json()
         assert data["checks"]["redis-reachable"]["ok"] is True
+        assert data["checks"]["redis-reachable"]["failThreshold"] == 2
+        assert "failThreshold" not in data["checks"]["db-reachable"]
 
     def test_redis_check_fails_when_redis_unreachable(self, client):
         mock_redis = _make_mock_redis(ping_raises=Exception("Connection refused"))
@@ -277,6 +279,16 @@ class TestHealthChecks:
         assert "techDetail" in check
         assert "debug" in check
         assert "Connection refused" in check["debug"]
+        assert check["failThreshold"] == 2
+
+    def test_redis_check_fails_when_redis_times_out(self, client):
+        mock_redis = _make_mock_redis(ping_raises=asyncio.TimeoutError())
+        with patch("app.main.get_redis", return_value=mock_redis):
+            data = client.get("/_info").json()
+        check = data["checks"]["redis-reachable"]
+        assert check["ok"] is False
+        assert "timeout" in check["debug"]
+        assert check["failThreshold"] == 2
 
     def test_one_check_failure_does_not_prevent_others(self, client):
         """A failure in one check must not propagate — all checks must always appear."""

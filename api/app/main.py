@@ -269,16 +269,18 @@ async def check_db() -> dict:
 async def check_redis() -> dict:
     """Check whether Redis is reachable."""
     tech_detail = "Checks whether a connection to Redis can be established"
+    # A sub-second stall shouldn't alert.
+    base = {"techDetail": tech_detail, "failThreshold": 2}
     try:
         redis_conn = get_redis()
         await run_probe("redis-ping", redis_conn.ping, CHECK_TIMEOUT)
-        return {"ok": True, "techDetail": tech_detail}
+        return {**base, "ok": True}
     except asyncio.TimeoutError as exc:
         log.warning("redis-reachable check timed out after %ss", CHECK_TIMEOUT)
-        return {"ok": False, "techDetail": tech_detail, "debug": _timeout_debug(exc)}
+        return {**base, "ok": False, "debug": _timeout_debug(exc)}
     except Exception as exc:
         log.warning("redis-reachable check failed: %r", exc)
-        return {"ok": False, "techDetail": tech_detail, "debug": repr(exc)}
+        return {**base, "ok": False, "debug": repr(exc)}
 
 
 async def get_worker_memory_rss_bytes() -> int | None:
