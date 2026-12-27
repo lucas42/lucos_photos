@@ -30,7 +30,7 @@ jobs:
   test-db-integration:
     docker:
       - image: cimg/python:3.14
-      - image: pgvector/pgvector:pg16
+      - image: pgvector/pgvector:1.0.0-pg16-trixie # Not updated by Dependabot: match docker-compose.yml
         name: postgres
         environment:
           POSTGRES_USER: photos
