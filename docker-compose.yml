@@ -90,7 +90,7 @@ services:
 
   postgres:
     container_name: lucos_photos_postgres
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:1.0.0-pg16-trixie # .circleci/config.yml must use the same tag
     volumes:
       - postgres_data:/var/lib/postgresql/data
     environment:

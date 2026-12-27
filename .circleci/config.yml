@@ -30,7 +30,7 @@ jobs:
   test-db-integration:
     docker:
       - image: cimg/python:3.14
-      - image: pgvector/pgvector:pg16
+      - image: pgvector/pgvector:1.0.0-pg16-trixie # Not updated by Dependabot: match docker-compose.yml
         name: postgres
         environment:
           POSTGRES_USER: photos
@@ -41,6 +41,11 @@ jobs:
       POSTGRES_PASSWORD: test
     steps:
       - checkout
+      - run:
+          name: CI and Compose must pin the same Postgres image
+          command: |
+            pin() { sed -nE 's/^ *(- )?image: (pgvector[^ ]+).*/\2/p' "$1"; }
+            test -n "$(pin docker-compose.yml)" && diff <(pin docker-compose.yml) <(pin .circleci/config.yml)
       - run:
           name: Install dependencies
           command: pip install -e shared/ -r api/requirements.txt -r api/requirements-test.txt
