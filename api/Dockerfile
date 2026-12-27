@@ -1,4 +1,4 @@
-FROM lucas42/lucos_navbar:2.3.2 AS navbar
+FROM lucas42/lucos_navbar:2.3.4 AS navbar
 
 FROM node:26.15.1-alpine AS search-component
 WORKDIR /build
