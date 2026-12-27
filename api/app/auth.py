@@ -270,7 +270,7 @@ def _is_valid_key(authorization: str | None) -> bool:
 
     Accepts both 'Bearer <token>' and 'key <token>' schemes (the Android app uses
     the latter). Returns False if the header is absent, malformed, or the token is
-    not in CLIENT_KEYS.
+    not an unscoped entry in CLIENT_KEYS.
     """
     if not authorization:
         return False
@@ -279,8 +279,9 @@ def _is_valid_key(authorization: str | None) -> bool:
         return False
     token = parts[1]
     client_keys_str = os.environ.get("CLIENT_KEYS", "")
-    valid_keys = {entry.split("=", 1)[1] for entry in client_keys_str.split(";") if "=" in entry}
-    return token in valid_keys
+    tokens = (entry.split("=", 1)[1] for entry in client_keys_str.split(";") if "=" in entry)
+    # A scoped entry is TOKEN|scope. No route here accepts a scoped key, so it opens nothing.
+    return token in {t for t in tokens if "|" not in t}
 
 
 def verify_key(authorization: Annotated[str | None, Header()] = None):
