@@ -156,7 +156,7 @@ Sensitive and environment-varying variables come from lucos_creds (see `.env.exa
 | `POSTGRES_PASSWORD` | lucos_creds | |
 | `LOGANNE_ENDPOINT` | lucos_creds | Named this way for cross-project consistency |
 | `LUCOS_CONTACTS_ORIGIN` | lucos_creds | |
-| `CLIENT_KEYS` | lucos_creds | Semicolon-separated `$system:$environment=$key` pairs; used by `POST /photos` and any future authenticated endpoints |
+| `CLIENT_KEYS` | lucos_creds | Semicolon-separated `$system:$environment=$key` pairs; used by `POST /photos` and any future authenticated endpoints. A key with scopes (`$key|scope,scope`) only opens routes asking for one of them: `photos:depictions:read` opens `GET /people/profile-pictures` |
 | `POSTGRES_USER` | docker-compose (hardcoded) | Always `photos` |
 | `POSTGRES_DB` | docker-compose (hardcoded) | Always `photos` |
 | `DATABASE_URL` | constructed in code | Built via `URL.create()` in `shared/lucos_photos_common/database.py` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and hardcoded host/port/db |

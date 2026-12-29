@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
@@ -13,14 +14,16 @@ import mimeparse
 import numpy as np
 from anyio import from_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from loganne import updateLoganne
+from rdflib import Graph, URIRef
+from rdflib.namespace import FOAF
 from sqlalchemy import exists, func, insert, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth import verify_session_or_key, verify_session_or_key_for_embedded_image
+from app.auth import verify_depictions_key, verify_session_or_key, verify_session_or_key_for_embedded_image
 from app.database import get_db
 from app.db_lock import serialised
 from app.serializers import DERIVATIVES_DIR, person_profile_picture_url, person_to_dict, photo_to_dict
@@ -173,6 +176,31 @@ def create_person(
         from_thread.run(partial(emit_loganne_event, "personCreated", f"{label} created in lucos_photos"))
 
     return result
+
+
+@router.get("/people/profile-pictures")
+def list_profile_pictures(
+    _: Annotated[None, Depends(verify_depictions_key)],
+    db: Session = Depends(get_db),
+):
+    """Which contacts have a profile picture, as Turtle, for lucos_arachne (lucas42/lucos_photos#738).
+    Holds nothing but contact and picture URLs."""
+    contacts_origin = os.environ["LUCOS_CONTACTS_ORIGIN"].rstrip("/")
+    app_origin = os.environ["APP_ORIGIN"].rstrip("/")
+    graph = Graph()
+    graph.bind("foaf", FOAF)
+    for person_id, contact_id in db.query(Person.id, Person.contact_id).filter(Person.contact_id.isnot(None)):
+        # contact_id is free text which users can set, so only lucos_contacts IDs are used
+        if not re.fullmatch(r"[1-9][0-9]*", contact_id):
+            continue
+        if not (DERIVATIVES_DIR / f"{person_id}_profile.jpg").exists():
+            continue
+        graph.add((
+            URIRef(f"{contacts_origin}/people/{contact_id}"),
+            FOAF.depiction,
+            URIRef(f"{app_origin}/people/by-contact/{contact_id}/profile-picture"),
+        ))
+    return Response(graph.serialize(format="turtle"), media_type="text/turtle", headers={"Cache-Control": "private, no-cache"})
 
 
 @router.get("/people/by-contact/{contact_id}/profile-picture")

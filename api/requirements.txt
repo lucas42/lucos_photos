@@ -14,3 +14,4 @@ Pillow
 python-mimeparse
 PyJWT[crypto]>=2.15.1
 numpy
+rdflib>=7.6.0
