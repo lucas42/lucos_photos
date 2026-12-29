@@ -28,6 +28,7 @@ AITHNE_LOGIN_URL = f"{AITHNE_ORIGIN}/auth/login"
 APP_ORIGIN = os.environ.get("APP_ORIGIN", "")
 
 REQUIRED_SCOPE = "photos:use"
+DEPICTIONS_SCOPE = "photos:depictions:read"
 CLOCK_SKEW = 30  # seconds, per contract §"Clock skew"
 
 WWW_AUTHENTICATE = {"WWW-Authenticate": 'Bearer realm="lucos_photos"'}
@@ -265,23 +266,44 @@ def _check_csrf(request: Request) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _is_valid_key(authorization: str | None) -> bool:
-    """Return True if the Authorization header contains a valid CLIENT_KEYS entry.
+def _key_scopes(authorization: str | None) -> "set | None":
+    """Return the scopes of the CLIENT_KEYS entry matching the Authorization header, or None if nothing matches.
 
     Accepts both 'Bearer <token>' and 'key <token>' schemes (the Android app uses
-    the latter). Returns False if the header is absent, malformed, or the token is
-    not an unscoped entry in CLIENT_KEYS.
+    the latter). Entries are TOKEN or TOKEN|scope,scope; an unscoped one gives an empty set.
     """
     if not authorization:
-        return False
+        return None
     parts = authorization.split(" ", 1)
     if len(parts) != 2 or parts[0].lower() not in ("bearer", "key"):
-        return False
-    token = parts[1]
+        return None
     client_keys_str = os.environ.get("CLIENT_KEYS", "")
-    tokens = (entry.split("=", 1)[1] for entry in client_keys_str.split(";") if "=" in entry)
-    # A scoped entry is TOKEN|scope. No route here accepts a scoped key, so it opens nothing.
-    return token in {t for t in tokens if "|" not in t}
+    for entry in client_keys_str.split(";"):
+        if "=" not in entry:
+            continue
+        token, separator, scope_list = entry.split("=", 1)[1].partition("|")
+        if token == parts[1]:
+            scopes = {s for s in scope_list.split(",") if s}
+            # A scoped entry with nothing listed opens nothing, rather than counting as unscoped
+            return None if separator and not scopes else scopes
+    return None
+
+
+def _is_valid_key(authorization: str | None) -> bool:
+    """Return True if the Authorization header contains an unscoped CLIENT_KEYS entry.
+
+    A scoped key only opens the routes which ask for its scope.
+    """
+    return _key_scopes(authorization) == set()
+
+
+def verify_depictions_key(authorization: Annotated[str | None, Header()] = None):
+    """Only accept keys with the photos:depictions:read scope: no sessions, no unscoped keys."""
+    scopes = _key_scopes(authorization)
+    if scopes is None:
+        raise HTTPException(status_code=401, detail="Invalid key", headers=WWW_AUTHENTICATE)
+    if DEPICTIONS_SCOPE not in scopes:
+        raise HTTPException(status_code=403, detail=f"This requires the {DEPICTIONS_SCOPE} scope.")
 
 
 def verify_key(authorization: Annotated[str | None, Header()] = None):
