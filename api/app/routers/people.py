@@ -31,6 +31,17 @@ from app.services import emit_loganne_event, fetch_contact_name
 from lucos_photos_common.models import Face, FaceEmbedding, FacePersonRejection, MediaItem, Person, PhotoPerson, ProcessingState, ProcessingStatus
 
 router = APIRouter()
+
+# lucos_contacts IDs are positive integers. They end up in URLs, so nothing else is accepted
+CONTACT_ID_PATTERN = re.compile(r"[1-9][0-9]*")
+
+
+def parse_contact_id(value) -> str:
+    if not CONTACT_ID_PATTERN.fullmatch(str(value)):
+        raise HTTPException(status_code=422, detail="contactId must be an integer contact ID")
+    return str(value)
+
+
 log = logging.getLogger(__name__)
 
 
@@ -121,9 +132,11 @@ def create_person(
         raise HTTPException(status_code=422, detail="name is required")
 
     contact_id = body.get("contactId")
+    if contact_id is not None:
+        contact_id = parse_contact_id(contact_id)
 
     if contact_id:
-        contact_name = from_thread.run(fetch_contact_name, str(contact_id))
+        contact_name = from_thread.run(fetch_contact_name, contact_id)
         if contact_name:
             name = contact_name
 
@@ -191,7 +204,7 @@ def list_profile_pictures(
     graph.bind("foaf", FOAF)
     for person_id, contact_id in db.query(Person.id, Person.contact_id).filter(Person.contact_id.isnot(None)):
         # contact_id is free text which users can set, so only lucos_contacts IDs are used
-        if not re.fullmatch(r"[1-9][0-9]*", contact_id):
+        if not CONTACT_ID_PATTERN.fullmatch(contact_id):
             continue
         if not (DERIVATIVES_DIR / f"{person_id}_profile.jpg").exists():
             continue
@@ -438,8 +451,9 @@ def link_person_contact(
             raise HTTPException(status_code=404, detail="Person not found")
         if not contact_id:
             raise HTTPException(status_code=422, detail="contactId is required")
+        contact_id = parse_contact_id(contact_id)
 
-        person.contact_id = str(contact_id)
+        person.contact_id = contact_id
         try:
             db.commit()
         except IntegrityError as e:
@@ -447,7 +461,7 @@ def link_person_contact(
             is_unique_violation = (e.orig and hasattr(e.orig, 'pgcode') and e.orig.pgcode == '23505') or \
                                   ("UNIQUE constraint failed" in str(e))
             if is_unique_violation:
-                existing = db.query(Person).filter(Person.contact_id == str(contact_id)).first()
+                existing = db.query(Person).filter(Person.contact_id == contact_id).first()
                 existing_person_id = str(existing.id) if existing else None
                 raise HTTPException(
                     status_code=409,
@@ -456,7 +470,7 @@ def link_person_contact(
             raise
         db.refresh(person)
 
-    contact_name = from_thread.run(fetch_contact_name, str(contact_id))
+    contact_name = from_thread.run(fetch_contact_name, contact_id)
     if contact_name:
         with serialised(db):
             person.display_name = contact_name
