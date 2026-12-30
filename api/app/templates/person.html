@@ -667,8 +667,10 @@
             closeMovePrompt();
             exitSelectMode();
 
-            moveConfirmation.innerHTML = `Moved ${faceIds.length} photo${faceIds.length === 1 ? '' : 's'} to ` +
-                `<a href="/people/${destinationId}">${destinationName}</a>`;
+            const destinationLink = document.createElement('a');
+            destinationLink.href = `/people/${destinationId}`;
+            destinationLink.textContent = destinationName;
+            moveConfirmation.replaceChildren(`Moved ${faceIds.length} photo${faceIds.length === 1 ? '' : 's'} to `, destinationLink);
             moveConfirmation.hidden = false;
         } catch (err) {
             console.error('Failed to move photos:', err);
