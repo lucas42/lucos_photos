@@ -149,12 +149,12 @@ class TestCreatePerson:
              patch("app.routers.people.fetch_contact_name", new_callable=AsyncMock, return_value=None):
             response = authenticated_client.post(
                 "/people",
-                json={"name": "Charlie", "contactId": "charlie-123"},
+                json={"name": "Charlie", "contactId": "123"},
             )
             assert response.status_code == 201
             data = response.json()
             assert data["name"] == "Charlie"
-            assert data["contactId"] == "charlie-123"
+            assert data["contactId"] == "123"
             assert "id" in data
 
             mock_emit.assert_called_once()
@@ -164,17 +164,27 @@ class TestCreatePerson:
     def test_create_person_missing_name(self, authenticated_client):
         response = authenticated_client.post(
             "/people",
-            json={"contactId": "charlie-123"},
+            json={"contactId": "123"},
         )
         assert response.status_code == 422
 
+    @pytest.mark.parametrize("contact_id", ["../admin", "1/../2", "1?x=y", "1\n", "01", "abc", "", -1, 1.5, True, ["1"]])
+    def test_contact_id_must_be_an_integer(self, authenticated_client, db_session, contact_id):
+        person = make_person(db_session, "Alice")
+        db_session.commit()
+        with patch("app.routers.people.fetch_contact_name", new_callable=AsyncMock) as fetch:
+            created = authenticated_client.post("/people", json={"name": "Bob", "contactId": contact_id})
+            linked = authenticated_client.put(f"/people/{person.id}/contact", json={"contactId": contact_id})
+        assert (created.status_code, linked.status_code) == (422, 422)
+        fetch.assert_not_called()
+
     def test_create_person_duplicate_contact_id(self, authenticated_client, db_session):
-        make_person(db_session, "Alice", contact_id="alice-123")
+        make_person(db_session, "Alice", contact_id="124")
         db_session.commit()
 
         response = authenticated_client.post(
             "/people",
-            json={"name": "Alice 2", "contactId": "alice-123"},
+            json={"name": "Alice 2", "contactId": "124"},
         )
         assert response.status_code == 409
         assert "already exists" in response.json()["detail"]
@@ -185,7 +195,7 @@ class TestCreatePerson:
              patch("app.routers.people.fetch_contact_name", new_callable=AsyncMock, return_value="Alice From Contacts"):
             response = authenticated_client.post(
                 "/people",
-                json={"name": "Alice Original", "contactId": "alice-123"},
+                json={"name": "Alice Original", "contactId": "124"},
             )
             assert response.status_code == 201
             data = response.json()
@@ -197,7 +207,7 @@ class TestCreatePerson:
              patch("app.routers.people.fetch_contact_name", new_callable=AsyncMock, return_value=None):
             response = authenticated_client.post(
                 "/people",
-                json={"name": "Alice Original", "contactId": "alice-123"},
+                json={"name": "Alice Original", "contactId": "124"},
             )
             assert response.status_code == 201
             assert response.json()["name"] == "Alice Original"
@@ -242,27 +252,27 @@ class TestLinkPersonContact:
             assert "Alice" in mock_emit.call_args[0][1]
 
     def test_link_contact_overwrites_existing(self, authenticated_client, db_session):
-        person = make_person(db_session, "Alice", contact_id="old-id")
+        person = make_person(db_session, "Alice", contact_id="125")
         db_session.commit()
 
         with patch("app.routers.people.emit_loganne_event", new_callable=AsyncMock), \
              patch("app.routers.people.fetch_contact_name", new_callable=AsyncMock, return_value=None):
             response = authenticated_client.put(
                 f"/people/{person.id}/contact",
-                json={"contactId": "new-id"},
+                json={"contactId": "126"},
             )
             assert response.status_code == 200
-            assert response.json()["contactId"] == "new-id"
+            assert response.json()["contactId"] == "126"
 
     def test_link_contact_duplicate(self, authenticated_client, db_session):
-        bob = make_person(db_session, "Bob", contact_id="shared-id")
+        bob = make_person(db_session, "Bob", contact_id="127")
         alice = make_person(db_session, "Alice")
         db_session.commit()
 
         with patch("app.routers.people.emit_loganne_event", new_callable=AsyncMock):
             response = authenticated_client.put(
                 f"/people/{alice.id}/contact",
-                json={"contactId": "shared-id"},
+                json={"contactId": "127"},
             )
             assert response.status_code == 409
             detail = response.json()["detail"]
