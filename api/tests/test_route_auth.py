@@ -25,7 +25,7 @@ PUBLIC_ROUTES = {
     ("MOUNT", ""),  # static files (stylesheet, scripts and icons), none of which hold user data
 }
 
-# The last one is a valid key under a scheme which isn't accepted
+# "Basic validkey" is a valid key under a scheme which isn't accepted
 CREDENTIALS = [{}, {"Authorization": "Basic validkey"}, {"Authorization": "Bearer wrongkey"}, {"Authorization": "key wrongkey"}]
 
 
