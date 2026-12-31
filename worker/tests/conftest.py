@@ -6,6 +6,7 @@ import pytest
 # Set loganne env vars before any imports that would trigger loganne module-level code.
 # The loganne library calls sys.exit() at import time if these aren't set.
 os.environ.setdefault("LOGANNE_ENDPOINT", "http://loganne.test/events")
+os.environ.setdefault("KEY_LUCOS_LOGANNE", "test-key")
 os.environ.setdefault("SYSTEM", "lucos_photos")
 os.environ.setdefault("APP_ORIGIN", "https://photos.example.com")
 from sqlalchemy import create_engine
