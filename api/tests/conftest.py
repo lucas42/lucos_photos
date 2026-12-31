@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 #   the outer shell environment has SYSTEM set to something else (e.g. "lucos_agent"
 #   in CI/agent sandboxes where setdefault would not override the existing value).
 os.environ.setdefault("LOGANNE_ENDPOINT", "http://loganne.test/events")
+os.environ.setdefault("KEY_LUCOS_LOGANNE", "test-key")
 os.environ["SYSTEM"] = "lucos_photos"
 
 from sqlalchemy import create_engine
