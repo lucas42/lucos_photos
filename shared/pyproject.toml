@@ -11,5 +11,5 @@ dependencies = [
     "httpx",
     "redis",
     "rq",
-    "lucos-loganne-pythonclient",
+    "lucos-loganne-pythonclient>=3.0.0",
 ]
